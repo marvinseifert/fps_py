@@ -62,6 +62,7 @@ import fpspy.arduino_commands as arduino_commands
 import fpspy.config
 import fpspy.generators
 import fpspy.stim
+import fpspy.stimulus_loop as stimulus_loop
 from fpspy.gui_client import PresenterClient
 
 _logger = logging.getLogger(__name__)
@@ -238,6 +239,16 @@ class InstrumentPanel(QMainWindow):
         # False for a selected file that could not be previewed, which keeps
         # Play and Load disabled rather than letting it kill a presenter.
         self.selection_is_playable = False
+        # LED power per firmware LED (arduino_commands.LED_LABELS), in %, as
+        # last sent; and whether the firmware echoed it ("sent", "confirmed",
+        # "mismatch"). None/"unknown" until something sets it.
+        n_leds = len(arduino_commands.LED_LABELS)
+        self.led_power: list[Optional[int]] = [None] * n_leds
+        self.led_power_state: list[str] = ["unknown"] * n_leds
+        # Stimulus loop: the loaded protocol, and its runner once started.
+        self.loop_csv: Optional[Path] = None
+        self.loop_steps: Optional[list] = None
+        self.loop_runner: Optional[stimulus_loop.LoopRunner] = None
 
         self._build_ui()
         self._refresh_file_list()
@@ -288,6 +299,7 @@ class InstrumentPanel(QMainWindow):
         layout.addWidget(self._build_device_group())
         layout.addWidget(self._build_stimulus_group(), stretch=1)
         layout.addWidget(self._build_transport_group())
+        layout.addWidget(self._build_loop_group())
         layout.addWidget(self._build_windows_group())
         return tab
 
@@ -494,6 +506,29 @@ class InstrumentPanel(QMainWindow):
         self.device_state_label.setStyleSheet(_MUTED)
         layout.addWidget(self.device_state_label)
 
+        # LED power, per LED. Shown because a power change persists on the
+        # device until the next one, and every later LED command uses it: a
+        # forgotten 12 % would silently dim everything after it.
+        power_row = QHBoxLayout()
+        power_title = QLabel("LED power:")
+        power_title.setToolTip(
+            "Power last set with ledpower, per LED (nm).\n"
+            "Bold: the firmware echoed the value back. Blue: sent, echo not "
+            "seen yet. Orange: the firmware reports a value fpspy did not "
+            "send.\n— : not set since the panel started; the firmware "
+            "cannot be asked."
+        )
+        power_row.addWidget(power_title)
+        self.led_power_labels = []
+        for label_text in arduino_commands.LED_LABELS:
+            label = QLabel()
+            label.setToolTip(power_title.toolTip())
+            self.led_power_labels.append(label)
+            power_row.addWidget(label)
+        power_row.addStretch()
+        layout.addLayout(power_row)
+        self._update_led_power_labels()
+
         caption = QLabel(
             "Last known state, inferred from what the device has printed. "
             "The firmware cannot be queried, and answers an idle command in "
@@ -685,6 +720,46 @@ class InstrumentPanel(QMainWindow):
 
         return group
 
+    def _build_loop_group(self) -> QGroupBox:
+        """Load and run a stimulus loop protocol (.csv), see fpspy.stimulus_loop."""
+        group = QGroupBox("Stimulus loop")
+        layout = QVBoxLayout(group)
+
+        row = QHBoxLayout()
+        self.loop_load_btn = QPushButton("Load stimulus loop…")
+        self.loop_load_btn.setToolTip(
+            "Open a protocol CSV: one row per screen stimulus, device protocol "
+            "(csteps, scf, chirp, ...) or hold (grey, black). The steps are "
+            "checked and listed before anything runs."
+        )
+        self.loop_load_btn.clicked.connect(self._on_loop_load)
+        row.addWidget(self.loop_load_btn)
+        self.loop_file_label = QLabel("No loop loaded")
+        self.loop_file_label.setStyleSheet(_MUTED)
+        row.addWidget(self.loop_file_label, stretch=1)
+        self.loop_start_btn = QPushButton("Start loop")
+        self.loop_start_btn.clicked.connect(self._on_loop_start)
+        row.addWidget(self.loop_start_btn)
+        self.loop_abort_btn = QPushButton("Abort loop")
+        self.loop_abort_btn.setToolTip(
+            "Stop the screen, interrupt the device protocol and switch the "
+            "LEDs off. The loop cannot be resumed."
+        )
+        self.loop_abort_btn.clicked.connect(self._on_loop_abort)
+        row.addWidget(self.loop_abort_btn)
+        layout.addLayout(row)
+
+        self.loop_list = QListWidget()
+        self.loop_list.setFixedHeight(110)
+        self.loop_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        layout.addWidget(self.loop_list)
+
+        self.loop_status_label = QLabel("")
+        self.loop_status_label.setWordWrap(True)
+        self.loop_status_label.setStyleSheet(_MUTED)
+        layout.addWidget(self.loop_status_label)
+        return group
+
     def _build_windows_group(self) -> QGroupBox:
         """One readout per presenter process, so a stuck window is visible.
 
@@ -715,23 +790,52 @@ class InstrumentPanel(QMainWindow):
     # ------------------------------------------------------------------
 
     def _poll(self):
+        runner = self.loop_runner if self._loop_running() else None
         for reply in self.client.drain_arduino():
             self._handle_device_event(reply)
+            if runner is not None:
+                runner.on_device(reply)
         for reply in self.client.drain_replies():
             self._handle_presenter_reply(reply)
+            if runner is not None:
+                runner.on_reply(reply)
         dead = self.client.dead_processes()
         if dead:
             for p in dead:
                 _logger.error(f"Presenter process {p.pid} exited ({p.exitcode}).")
+            if runner is not None:
+                runner.fail(f"presenter process exited ({dead[0].exitcode})")
+                self._update_loop_view()
             self.timer.stop()
             self._set_status(
                 f"{len(dead)} presenter process(es) exited. Restart fpspy.", _WARN
             )
+            return
+        if runner is not None:
+            runner.tick()
+            self._update_loop_view()
 
     def _handle_device_event(self, reply):
         text = reply.payload.get("text", "")
         self.device_last_line = text
         self.device_last_time = time.monotonic()
+
+        if reply.kind.startswith("led_power_"):
+            state = {
+                "led_power_sent": "sent",
+                "led_power_confirmed": "confirmed",
+                "led_power_mismatch": "mismatch",
+            }.get(reply.kind)
+            if state is not None:
+                for i in reply.payload.get("indices", []):
+                    self.led_power[i] = reply.payload.get("pct")
+                    self.led_power_state[i] = state
+                self._update_led_power_labels()
+            # Only the device's word goes in the event view; "sent" is fpspy
+            # talking to itself.
+            if reply.kind != "led_power_sent":
+                self._append_event(text)
+            return
 
         if reply.kind == "arduino_trigger":
             # Triggers arrive at frame rate; counting them keeps the event view
@@ -965,6 +1069,9 @@ class InstrumentPanel(QMainWindow):
         self._update_controls()
 
     def _on_stop(self):
+        if self._loop_running():
+            self.loop_runner.abort("Stop pressed")
+            self._update_loop_view()
         self.client.send_all("stop")
         self.pending = "stop"
         self._set_status("Stopping…", _PENDING)
@@ -1008,6 +1115,113 @@ class InstrumentPanel(QMainWindow):
     # Display helpers
     # ------------------------------------------------------------------
 
+    def _loop_running(self) -> bool:
+        return self.loop_runner is not None and self.loop_runner.running
+
+    def _on_loop_load(self):
+        start_dir = str(self.loop_csv.parent) if self.loop_csv else str(self.stim_dir)
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Stimulus loop protocol", start_dir, "Protocol (*.csv)"
+        )
+        if not chosen:
+            return
+        path = Path(chosen)
+        try:
+            steps = stimulus_loop.load_csv(path)
+        except (OSError, stimulus_loop.ProtocolError) as e:
+            self.loop_csv = None
+            self.loop_steps = None
+            self.loop_runner = None
+            self.loop_file_label.setText(f"Not loaded: {path.name}")
+            self.loop_file_label.setStyleSheet(_WARN)
+            self.loop_list.clear()
+            self.loop_status_label.setText(str(e))
+            self.loop_status_label.setStyleSheet(_WARN)
+            self._set_status(f"Stimulus loop not loaded: {e}", _WARN)
+            self._update_controls()
+            return
+        self.loop_csv = path
+        self.loop_steps = steps
+        self.loop_runner = None
+        self.loop_file_label.setText(path.name)
+        self.loop_file_label.setToolTip(str(path))
+        self.loop_file_label.setStyleSheet("")
+        self.loop_list.clear()
+        for step in steps:
+            self.loop_list.addItem(step.describe())
+        fixed = stimulus_loop.total_fixed_duration(steps)
+        self.loop_status_label.setText(
+            f"{len(steps)} steps. Holds alone take {fixed / 60:.0f} min; "
+            "stimuli and device protocols add to that."
+        )
+        self.loop_status_label.setStyleSheet(_MUTED)
+        self._set_status(f"Stimulus loop loaded: {path.name}")
+        self._update_controls()
+
+    def _on_loop_start(self):
+        if self.loop_steps is None or self._loop_running():
+            return
+        out_dir = self.client.out_dir
+        if out_dir is None:
+            out_dir = fpspy.config.create_outdir(self.config)
+        # A finished or aborted runner cannot restart; each run gets its own,
+        # with its own log.
+        self.loop_runner = stimulus_loop.LoopRunner(
+            self.client, self.loop_steps, out_dir, csv_path=self.loop_csv
+        )
+        self.loop_runner.start()
+        self._append_event(f"Stimulus loop started, log: {self.loop_runner.log.path.name}")
+        self._set_status(f"Stimulus loop running. Log: {self.loop_runner.log.path}", _PENDING)
+        self.loop_runner.tick()
+        self._update_loop_view()
+        self._update_controls()
+
+    def _on_loop_abort(self):
+        if not self._loop_running():
+            return
+        self.loop_runner.abort()
+        self._update_loop_view()
+        self._update_controls()
+
+    def _update_loop_view(self):
+        runner = self.loop_runner
+        if runner is None:
+            return
+        for i in range(self.loop_list.count()):
+            item = self.loop_list.item(i)
+            font = item.font()
+            font.setBold(runner.running and i == runner.step_idx)
+            item.setFont(font)
+            done = i < runner.step_idx or runner.state == "finished"
+            item.setForeground(
+                self.loop_list.palette().placeholderText() if done
+                else self.loop_list.palette().text()
+            )
+        if runner.running:
+            self.loop_list.scrollToItem(self.loop_list.item(runner.step_idx))
+            step = runner.current_step
+            elapsed = time.perf_counter() - runner.started_at
+            self.loop_status_label.setText(
+                f"Step {runner.step_idx + 1}/{len(runner.steps)} ({step.stimulus}): "
+                f"{runner.status_text()} · running {elapsed / 60:.0f} min"
+            )
+            self.loop_status_label.setStyleSheet(_PENDING)
+        else:
+            style = {"finished": _OK, "aborted": _WARN, "error": _WARN}.get(runner.state, _MUTED)
+            log = f" Log: {runner.log.path}" if runner.log else ""
+            self.loop_status_label.setText(runner.status_text() + "." + log)
+            self.loop_status_label.setStyleSheet(style)
+            if runner.state in ("finished", "aborted", "error"):
+                self._update_controls()
+
+    def _update_led_power_labels(self):
+        styles = {"sent": _PENDING, "confirmed": _OK, "mismatch": _WARN}
+        for i, label in enumerate(self.led_power_labels):
+            name = arduino_commands.LED_LABELS[i]
+            pct = self.led_power[i]
+            label.setText(f"{name}: {'—' if pct is None else f'{pct}%'}")
+            label.setStyleSheet(styles.get(self.led_power_state[i], _MUTED))
+
     def selected_path(self) -> Optional[Path]:
         item = self.file_list.currentItem()
         if item is None:
@@ -1040,7 +1254,13 @@ class InstrumentPanel(QMainWindow):
 
     def _update_controls(self):
         """Disable whatever cannot be done right now, rather than failing later."""
-        busy = self.playing or self.pending is not None
+        looping = self._loop_running()
+        busy = self.playing or self.pending is not None or looping
+        self.loop_load_btn.setEnabled(not looping)
+        self.loop_start_btn.setEnabled(
+            self.loop_steps is not None and not looping and not self.playing
+        )
+        self.loop_abort_btn.setEnabled(looping)
         can_open = self.selected_path() is not None and self.selection_is_playable
         stepping = self.total_frames > 0 and not self.playing
 
@@ -1056,11 +1276,16 @@ class InstrumentPanel(QMainWindow):
         # white screen and resets the LEDs, neither of which implies that
         # something is playing.
         self.stop_btn.setEnabled(True)
-        self.white_btn.setEnabled(not self.playing)
+        self.white_btn.setEnabled(not self.playing and not looping)
+        # Device commands typed during a loop would land mid-protocol, where
+        # the firmware drops them, or change the LEDs under the loop's feet.
+        self.send_cmd_btn.setEnabled(not looping)
         self.prev_btn.setEnabled(stepping and self.current_frame >= 0)
         self.next_btn.setEnabled(stepping and self.current_frame < self.total_frames - 1)
 
     def closeEvent(self, event):
+        if self._loop_running():
+            self.loop_runner.abort("panel closed")
         self.timer.stop()
         self.client.shutdown()
         event.accept()

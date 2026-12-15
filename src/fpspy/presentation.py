@@ -242,6 +242,7 @@ class Presenter:
 
     dropped_frames_filename_fmt = "dropped_frames_win{window_idx}.csv"
     frame_timings_filename_fmt = "frame_timings_win{window_idx}.npz"
+    colour_log_filename_fmt = "colour_changes_win{window_idx}_play{play_idx:03d}.csv"
     _window: BaseWindow | None = None
     _logger: logging.LoggerAdapter | None = None
     def __init__(
@@ -342,6 +343,9 @@ class Presenter:
         self.active_clear_rgba = self.clear_rgba
         # Play state is used when loading and stepping (not needed for one-shot play).
         self.play_state: Optional[PlayState] = None
+        # Counts play() calls, so per-play output files of one session (e.g.
+        # a stimulus loop) don't overwrite one another.
+        self.play_count = 0
 
 
     @property
@@ -675,6 +679,11 @@ class Presenter:
             first frame.
         """
         speed = speed if speed is not None else 1.0
+        self.play_count += 1
+        self.logger.info(
+            f"Play {self.play_count}: {stim_path} (loops={loops}, "
+            f"colours={arduino_colours!r}, change_logic={change_logic})"
+        )
         prog, frame_idxs, s_frames, triggers_arr = self._load(
             stim_path, stim_config, loops, t0, speed
         )
@@ -728,15 +737,20 @@ class Presenter:
         # Skipped (and never-reached) frames stay NaN. All stats and file
         # writing happen in _save_timings(), after the loop.
         timings = np.full((N, 4), np.nan, dtype=np.float64)
+        # (frame, pattern index, perf_counter, colour) per colour change.
+        # A list append only; written out by _save_colour_log() after the loop.
+        colour_log = []
         # change_logic == 1 means one fixed colour for the whole stimulus, so
         # it is sent once here rather than tested for on every frame.
         if colours and change_logic == 1:
+            colour_log.append((-1, -1, time.perf_counter(), colours[0]))
             self.notify_colour(colours[0])
         for i in range(N):
             timings[i, 0] = time.perf_counter()
             is_exit = self.communicate()
             if is_exit:
                 self._save_timings(timings, s_frames)
+                self._save_colour_log(colour_log)
                 return dropped_frames
 
             # Sync frame presentation to the scheduled time.
@@ -754,6 +768,9 @@ class Presenter:
             if colours and change_logic > 1:
                 pattern_index = int(frame_idxs[i])
                 if pattern_index % change_logic == 0 and pattern_index < len(colours):
+                    colour_log.append(
+                        (i, pattern_index, time.perf_counter(), colours[pattern_index])
+                    )
                     self.notify_colour(colours[pattern_index])
 
             # Clear window to white, render the stimulus and swap buffers.
@@ -769,7 +786,31 @@ class Presenter:
         # honored and shader_loop returns as soon as it's swapped in.
         _wait_or_skip(s_frames[-1], None, self.fps, self.logger)
         self._save_timings(timings, s_frames)
+        self._save_colour_log(colour_log)
         return dropped_frames
+
+    def _save_colour_log(self, colour_log):
+        """Write the colour changes of the last play, if any were sent.
+
+        Only the presenter that owns the device sends colours, so the others
+        write nothing. Frame -1 is the single colour sent before the first
+        frame (change_logic == 1). The colour column is the entry as given
+        (e.g. "led_610@40"); the commands it expanded to are in the
+        presenter log.
+        """
+        if not colour_log or self._on_colour is None:
+            return
+        out_path = self.out_dir / self.colour_log_filename_fmt.format(
+            window_idx=self.process_idx, play_idx=self.play_count
+        )
+        with open(out_path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["frame", "pattern_index", "perf_counter", "colour"])
+            for frame, pattern, t, colour in colour_log:
+                writer.writerow([frame, pattern, f"{t:.6f}", colour])
+        self.logger.info(
+            f"{len(colour_log)} colour change(s) saved to {out_path}"
+        )
 
     def _save_timings(self, timings, s_frames):
         """Save per-frame timestamps to disk and log a one-shot summary.

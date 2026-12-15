@@ -15,6 +15,7 @@ import fpspy.exports
 import fpspy.stim
 import fpspy.fps_queue
 import fpspy.presentation
+import fpspy.stimulus_loop
 import fpspy._logging as _logging
 import json
 
@@ -194,6 +195,112 @@ def play(
         lazy_textures,
         verbose,
     )
+
+
+def _loop(
+    protocol_path: Path,
+    config_path: Optional[Path] = None,
+    out_dir: Optional[Path] = None,
+    enable_triggers: bool = True,
+    dry_run: bool = False,
+    verbose: int = 0,
+):
+    """Body of the `loop` command; callable directly, like _play."""
+    log_level = "WARNING" if verbose == 0 else "INFO" if verbose == 1 else "DEBUG"
+    _logging.setup_main_logging(log_level)
+
+    try:
+        steps = fpspy.stimulus_loop.load_csv(protocol_path, check_files=not dry_run)
+    except (OSError, fpspy.stimulus_loop.ProtocolError) as e:
+        _logger.error(f"Error: {e}")
+        raise typer.Exit(1)
+    if dry_run:
+        for step in steps:
+            print(step.describe())
+            for action in step.actions:
+                print(f"    {action.describe()}")
+        fixed = fpspy.stimulus_loop.total_fixed_duration(steps)
+        print(
+            f"{len(steps)} steps. Holds and settles: {fixed / 60:.1f} min; "
+            "stimuli and device protocols add to that."
+        )
+        return
+
+    needs_device = any(
+        a.kind == "device_wait" for step in steps for a in step.actions
+    )
+    if needs_device and not enable_triggers:
+        _logger.error(
+            "Error: this loop waits for the Arduino's 'finished', and "
+            "--no-triggers disables the Arduino. Use --dry-run to check a "
+            "protocol without a device."
+        )
+        raise typer.Exit(1)
+
+    config = fpspy.config.load_config(config_path)
+    delay = fpspy.config.get_presentation_delay(config)
+    if out_dir is None:
+        out_dir = fpspy.config.create_outdir(config)
+    _logger.info(f"{out_dir} [output dir]")
+
+    client = fpspy.gui_client.PresenterClient.start(
+        config, out_dir, delay, enable_triggers, log_level
+    )
+    try:
+        state = fpspy.stimulus_loop.run_blocking(
+            client, steps, out_dir, csv_path=protocol_path
+        )
+    finally:
+        client.shutdown()
+    _logger.warning(f"Stimulus loop {state}. Output: {out_dir}")
+    if state != "finished":
+        raise typer.Exit(1)
+
+
+@cli_app.command()
+def loop(
+    protocol_path: Path = typer.Argument(
+        ...,
+        help="Stimulus loop protocol (.csv): one row per screen stimulus, device "
+        "protocol or hold.",
+    ),
+    config_path: Optional[Path] = typer.Option(
+        None,
+        "--config",
+        "-c",
+        help="Path to the TOML configuration file. If omitted, try loading user"
+        f"config from {fpspy.config.user_config_dir()}. If that fails, an "
+        "bundled default is used.",
+    ),
+    out_dir: Optional[Path] = typer.Option(
+        None,
+        "--out-dir",
+        "-o",
+        help=(
+            "Directory to save logs and output data. If omitted, use "
+            f"{fpspy.config.default_log_dir()}/<timestamp>/."
+        ),
+    ),
+    enable_triggers: bool = typer.Option(
+        True,
+        "--triggers/--no-triggers",
+        help="Enable the Arduino. A loop with device steps needs it.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Print the steps and their actions, then exit. Opens no window.",
+    ),
+    verbose: int = typer.Option(
+        0,
+        "--verbose",
+        "-v",
+        count=True,
+        help="Increase verbosity (-v for INFO, -vv for DEBUG)",
+    ),
+):
+    """Run a stimulus loop protocol (.csv) from start to end."""
+    _loop(protocol_path, config_path, out_dir, enable_triggers, dry_run, verbose)
 
 
 @cli_app.command()

@@ -30,11 +30,14 @@ _logger = logging.getLogger(__name__)
 class PresenterClient:
     """The main process's handle on the running presenter processes."""
 
-    def __init__(self, processes, cmd_queues, reply_queues, arduino_queue):
+    def __init__(self, processes, cmd_queues, reply_queues, arduino_queue,
+                 out_dir=None):
         self.processes = processes
         self.cmd_queues = cmd_queues
         self.reply_queues = reply_queues
         self.arduino_queue = arduino_queue
+        # Where the presenters write their logs; a stimulus loop logs there too.
+        self.out_dir = out_dir
 
     @classmethod
     def start(cls, config, out_dir, delay, enable_triggers, log_level="WARNING"):
@@ -44,7 +47,7 @@ class PresenterClient:
                 config, out_dir, delay, enable_triggers, log_level
             )
         )
-        return cls(processes, cmd_queues, reply_queues, arduino_queue)
+        return cls(processes, cmd_queues, reply_queues, arduino_queue, out_dir)
 
     @property
     def n_windows(self) -> int:

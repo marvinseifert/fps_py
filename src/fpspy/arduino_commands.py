@@ -28,7 +28,7 @@ INTERRUPT = "b"
 # (command, what the firmware does with it)
 COMMANDS: list[tuple[str, str]] = [
     ("f", "Play a white full field flash for a configured number of cycles."),
-    ("ledpower", "Set the LED power (contrast) based on user input for channel and percentage."),
+    ("ledpower", "ledpower <idx> <pct>: store LED power, idx 0=660 1=610 2=560 3=535 4=500 5=460 6=413 7=365, 8=all; pct 0-100. Applies from the next LED command."),
     ("chirp_660", "Play a frequency chirp on LED 660 (Red)."),
     ("chirp_610", "Play a frequency chirp on LED 610 (Orange)."),
     ("chirp_560", "Play a frequency chirp on LED 560 (Green-Yellow)."),
@@ -37,11 +37,11 @@ COMMANDS: list[tuple[str, str]] = [
     ("chirp_460", "Play a frequency chirp on LED 460 (Blue)."),
     ("chirp_413", "Play a frequency chirp on LED 413 (Purple)."),
     ("chirp_365", "Play a frequency chirp on LED 365 (UV)."),
-    ("chirp", "Play a frequency chirp on all active LEDs."),
+    ("chirp", "chirp [n]: play a frequency chirp on all active LEDs, n repeats (default 3)."),
     ("noise", "Play color noise at 30Hz on configured noise channels."),
     ("ternary_noise", "Play 3-level (off/grey/on) pink noise at 30Hz, one unique 15 min sequence."),
     ("bw_ternary_noise", "Like ternary_noise, but all active LEDs follow one sequence (black and white)."),
-    ("scf", "Play single chromatic full-field flashes for all LEDs sequentially."),
+    ("scf", "scf [n]: play single chromatic full-field flashes for all LEDs sequentially, n cycles (default 5)."),
     ("wscf", "Play single chromatic full-field flashes for all LEDs sequentially with white."),
     ("scf_non_uv", "Play single chromatic full-field flashes for all LEDs except UV."),
     ("pcf", "Play pulse chromatic full-field flashes for all LEDs sequentially."),
@@ -49,7 +49,7 @@ COMMANDS: list[tuple[str, str]] = [
     ("off", "Switch off all LEDs."),
     ("forever", "Switch on custom LEDs continuously based on multiple serial arguments."),
     ("nflashes", "Play a flash at a given wavelength followed by one at the next lower wavelength."),
-    ("csteps", "Play contrast steps (decreasing intensity by 10%) for all active LEDs."),
+    ("csteps", "csteps [n]: play contrast steps (decreasing intensity by 10%) for all active LEDs, n repeats (default 3)."),
     ("csteps_660", "Play contrast steps for LED 660."),
     ("csteps_610", "Play contrast steps for LED 610."),
     ("csteps_560", "Play contrast steps for LED 560."),
@@ -104,7 +104,124 @@ def unknown_colours(colour_spec: str) -> list[str]:
     """The entries of a comma-separated colour spec the firmware would drop.
 
     Used to warn before a stimulus starts, since a bad colour is silently
-    ignored mid-presentation and the LEDs simply never change.
+    ignored mid-presentation and the LEDs simply never change. An entry may
+    carry a power suffix ("led_610@40", see split_power); a malformed suffix
+    counts as unknown too.
     """
     entries = [c.strip() for c in colour_spec.split(",") if c.strip()]
-    return [c for c in entries if not is_known(c)]
+    unknown = []
+    for entry in entries:
+        try:
+            command, _ = split_power(entry)
+        except ValueError:
+            unknown.append(entry)
+            continue
+        if not is_known(command):
+            unknown.append(entry)
+    return unknown
+
+
+# --- LED power -------------------------------------------------------------
+#
+# `ledpower <idx> <pct>` stores a power for one LED of the firmware's all_leds
+# array (src/led_powers.cpp), or for all of them when idx is outside 0..7.
+# It only stores the value: the light changes when the next LED command runs.
+# `pct` is parsed with atoi, so it must be a whole number 0-100.
+
+# all_leds order in the firmware: index -> wavelength label.
+LED_LABELS: list[str] = ["660", "610", "560", "535", "500", "460", "413", "365"]
+# Any index outside 0..7 sets every LED; this is the one fpspy sends.
+ALL_LEDS_INDEX = 8
+POWER_COMMAND = "ledpower"
+
+# Which all_leds indices each colour command lights. Used to send the power
+# for exactly the LEDs a colour command switches on.
+POWER_TARGETS: dict[str, tuple[int, ...]] = {
+    "led_660": (0,),
+    "led_610": (1,),
+    "led_560": (2,),
+    "led_535": (3,),
+    "led_500": (4,),
+    "led_460": (5,),
+    "led_413": (6,),
+    "led_365": (7,),
+    "led_365_a_416": (7, 6),
+    "led_460_a_560": (5, 2),
+    "greens_on": (2, 3),
+    "reds_on": (0, 1),
+    "white": (ALL_LEDS_INDEX,),
+}
+
+# A colour command without an explicit power runs at this power.
+DEFAULT_POWER = 100
+
+POWER_SEPARATOR = "@"
+
+
+def split_power(entry: str) -> tuple[str, int | None]:
+    """Split a colour entry into (command, power in % or None).
+
+    "led_610@40" -> ("led_610", 40); "led_610" -> ("led_610", None).
+    Raises ValueError for a power that is not a whole number 0-100, since the
+    firmware would truncate or misread it without saying so.
+    """
+    entry = entry.strip()
+    if POWER_SEPARATOR not in entry:
+        return entry, None
+    command, _, pct_text = entry.partition(POWER_SEPARATOR)
+    pct = _parse_pct(pct_text)
+    return command.strip(), pct
+
+
+def _parse_pct(text: str) -> int:
+    text = text.strip().rstrip("%").strip()
+    try:
+        pct = int(text)
+    except ValueError:
+        raise ValueError(
+            f"LED power must be a whole number of percent, got {text!r}"
+        ) from None
+    if not 0 <= pct <= 100:
+        raise ValueError(f"LED power must be 0-100 %, got {pct}")
+    return pct
+
+
+def power_command(idx: int, pct: int) -> str:
+    """The firmware command that stores `pct` % for LED `idx` (8 = all)."""
+    return f"{POWER_COMMAND} {idx} {pct}"
+
+
+def colour_to_commands(entry: str) -> list[str]:
+    """Firmware commands that show one colour entry at its power.
+
+    A colour command that lights LEDs is always preceded by the ledpower
+    command(s) for those LEDs, at the entry's power or DEFAULT_POWER. Without
+    that, the LEDs would run at whatever power an earlier command left behind.
+    Commands that light nothing (e.g. "O") are sent as they are.
+    """
+    command, pct = split_power(entry)
+    targets = POWER_TARGETS.get(command)
+    if targets is None:
+        if pct is not None:
+            raise ValueError(f"{command!r} lights no LEDs; it cannot take a power")
+        return [command]
+    pct = DEFAULT_POWER if pct is None else pct
+    return [power_command(idx, pct) for idx in targets] + [command]
+
+
+def parse_power_command(command: str) -> tuple[int, int] | None:
+    """(idx, pct) for a well-formed `ledpower <idx> <pct>` command, else None."""
+    parts = command.split()
+    if len(parts) != 3 or parts[0] != POWER_COMMAND:
+        return None
+    try:
+        return int(parts[1]), int(parts[2])
+    except ValueError:
+        return None
+
+
+def power_indices(idx: int) -> list[int]:
+    """The all_leds indices a ledpower index applies to."""
+    if 0 <= idx < len(LED_LABELS):
+        return [idx]
+    return list(range(len(LED_LABELS)))

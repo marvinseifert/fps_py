@@ -1,10 +1,20 @@
 """Connect and communicate with Arduino devices over serial."""
 
+import logging
+import re
 import serial
 import threading
 import time
 
+import fpspy.arduino_commands as arduino_commands
 import fpspy.fps_queue
+
+_logger = logging.getLogger(__name__)
+
+# The firmware's echo of a ledpower command (src/utils.cpp set_led_contrast):
+# "Changing LED: <idx>" then "Setting power to: <fraction>".
+_ECHO_LED = re.compile(r"^Changing LED:\s*(-?\d+)$")
+_ECHO_POWER = re.compile(r"^Setting power to:\s*([-+]?\d*\.?\d+)$")
 
 
 def connect_to_arduino(port="COM3", baud_rate=9600):
@@ -244,6 +254,15 @@ class ArduinoController:
         # says nothing until the first line arrives is indistinguishable from
         # one talking to a dead port. So report it immediately.
         self._report_connection(port)
+        # LED power as fpspy last set it, per all_leds index, in %. None until
+        # something sets it: the firmware cannot be asked. "confirmed" means
+        # the firmware echoed the value back.
+        n = len(arduino_commands.LED_LABELS)
+        self.led_power: list[int | None] = [None] * n
+        self.led_power_confirmed: list[bool] = [False] * n
+        # The LED index from the last "Changing LED:" echo, waiting for its
+        # "Setting power to:" line. Only the reader thread touches it.
+        self._echo_led: int | None = None
         self._reader_stop = threading.Event()
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
         self._reader_thread.start()
@@ -266,9 +285,38 @@ class ArduinoController:
             self.status_queue, kind, self.sender_idx, text=text
         )
 
+    def _send(self, command: str):
+        """Send one command, and keep track of it if it sets LED power.
+
+        Every command except the per-frame trigger goes through here, so the
+        presenter log holds the full command history of the run.
+        """
+        self.arduino.send(command)
+        _logger.info(f"{command!r} [sent to device]")
+        parsed = arduino_commands.parse_power_command(command)
+        if parsed is None:
+            return
+        idx, pct = parsed
+        indices = arduino_commands.power_indices(idx)
+        for i in indices:
+            self.led_power[i] = pct
+            self.led_power_confirmed[i] = False
+        _logger.info(
+            f"LED power set to {pct} % for "
+            f"{_describe_leds(indices)} [awaiting firmware echo]"
+        )
+        fpspy.fps_queue.put_reply(
+            self.status_queue,
+            "led_power_sent",
+            self.sender_idx,
+            indices=indices,
+            pct=pct,
+            text=f"LED power {pct} % sent for {_describe_leds(indices)}",
+        )
+
     def on_play_start(self):
         """Enable per-frame trigger mode. Fired just before the render loop."""
-        self.arduino.send("t_s_on")
+        self._send("t_s_on")
         self.arduino.flush()
 
     def on_trigger(self):
@@ -278,16 +326,25 @@ class ArduinoController:
     def send_colour(self, colour: str):
         """Switch the LEDs. Fired from the render loop when the colour changes.
 
-        `colour` is a firmware command such as "led_610" or "white"; it is sent
-        as-is, so an unknown one is silently ignored by the device.
+        `colour` is a colour entry: a firmware command such as "led_610" or
+        "white", optionally with a power in %, "led_610@40". Commands that
+        light LEDs are preceded by the ledpower command for those LEDs, at
+        the given power or 100 % (arduino_commands.colour_to_commands). An
+        unknown command is sent as-is and silently ignored by the device.
         """
-        self.arduino.send(colour)
+        try:
+            commands = arduino_commands.colour_to_commands(colour)
+        except ValueError as e:
+            _logger.error(f"Bad colour entry {colour!r}: {e}. Not sent.")
+            return
+        for command in commands:
+            self._send(command)
 
     def on_stop(self):
         """Disable trigger mode and reset LEDs. Fired on stop and play end."""
-        self.arduino.send("t_s_off")
-        self.arduino.send("b")
-        self.arduino.send("O")
+        self._send("t_s_off")
+        self._send("b")
+        self._send("O")
 
     def handle_command(self, command: str, monitor: bool = False):
         """Forward a command from the GUI/main process to the Arduino.
@@ -296,7 +353,51 @@ class ArduinoController:
         reader thread reports "finished" (as "arduino_done") whenever it
         arrives, so there is no longer an on-demand monitor to start.
         """
-        self.arduino.send(command)
+        self._send(command)
+
+    def _check_power_echo(self, line: str):
+        """Match the firmware's ledpower echo against what was sent.
+
+        The echo is the only evidence that the device stored a power, so a
+        value is shown as confirmed only once it has been echoed back.
+        Reports "led_power_confirmed", or "led_power_mismatch" when the
+        device stored something other than what fpspy last sent.
+        """
+        m = _ECHO_LED.match(line)
+        if m:
+            self._echo_led = int(m.group(1))
+            return
+        m = _ECHO_POWER.match(line)
+        if not m or self._echo_led is None:
+            return
+        idx, self._echo_led = self._echo_led, None
+        # The firmware prints the fraction it stored (pct / 100).
+        pct = round(float(m.group(1)) * 100)
+        indices = arduino_commands.power_indices(idx)
+        matches = all(self.led_power[i] == pct for i in indices)
+        if matches:
+            for i in indices:
+                self.led_power_confirmed[i] = True
+            kind = "led_power_confirmed"
+            text = f"Device confirmed LED power {pct} % for {_describe_leds(indices)}"
+            _logger.info(text)
+        else:
+            # Something else set the power (e.g. a typed command, or a bare
+            # "ledpower" which the firmware reads as LED 0 at 0 %). Believe
+            # the device, since it is what the LEDs will do.
+            for i in indices:
+                self.led_power[i] = pct
+                self.led_power_confirmed[i] = True
+            kind = "led_power_mismatch"
+            text = (
+                f"Device reports LED power {pct} % for {_describe_leds(indices)}, "
+                "which is not what fpspy last sent"
+            )
+            _logger.warning(text)
+        fpspy.fps_queue.put_reply(
+            self.status_queue, kind, self.sender_idx,
+            indices=indices, pct=pct, text=text,
+        )
 
     def _read_loop(self):
         """Report every line the device prints, as it arrives.
@@ -313,6 +414,9 @@ class ArduinoController:
                 # take the rest of the telemetry with it.
                 lines = []
             for line in lines:
+                if line != "Trigger":
+                    _logger.info(f"{line!r} [from device]")
+                self._check_power_echo(line)
                 fpspy.fps_queue.put_reply(
                     self.status_queue,
                     self.LINE_EVENTS.get(line, "arduino_line"),
@@ -325,6 +429,14 @@ class ArduinoController:
         self._reader_stop.set()
         self._reader_thread.join(timeout=2)
         self.arduino.disconnect()
+
+
+def _describe_leds(indices: list[int]) -> str:
+    """"all LEDs" or "LED 610, 500" for a log line."""
+    if len(indices) == len(arduino_commands.LED_LABELS):
+        return "all LEDs"
+    labels = ", ".join(arduino_commands.LED_LABELS[i] for i in indices)
+    return f"LED {labels}"
 
 
 class Arduino2:
