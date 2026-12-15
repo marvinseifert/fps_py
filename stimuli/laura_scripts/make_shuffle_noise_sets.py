@@ -19,9 +19,16 @@ Each set has its own seed (np.random.seed), so it can be regenerated exactly (A 
     4px no shuffle (A, B, C; <letter>_4px_15Hz_20mins_no_shuffle.h5, 800 x 1000 px, fixed grid, Shuffle = False):
           A 402611271  B 402611272  C 402611273
 
+    40-min sets (15 Dec 2026, --mins 40; <letter>_32px_15Hz_40mins_shuffle_x4.h5, 36000 frames, stimuli_Dec_2026):
+    32px: A 324012151  B 324012152  C 324012153  D 324012154  E 324012155
+    200-min set for colour noise (15 Dec 2026, --mins 200; A_32px_15Hz_200mins_shuffle_x4.h5, 180000 frames
+    = 200 colour blocks of 900 frames -> 5 LEDs x 40 min with a 5- or 10-block LED pattern):
+    32px: A 322001215
+
 Run from the fps_py folder:
     python stimuli/laura_scripts/make_shuffle_noise_sets.py 4 B C              # square size, set letters
     python stimuli/laura_scripts/make_shuffle_noise_sets.py 4 --no-shuffle A B C
+    python stimuli/laura_scripts/make_shuffle_noise_sets.py 32 --mins 40 --out /mnt/mea_nas/Laura/stimuli/stimuli_Dec_2026 A B C D E
 """
 import sys
 from pathlib import Path
@@ -41,18 +48,29 @@ SIZES = {  # square size -> frame shape of that size's file A, seeds
     32: dict(height=800, width=1024, crop_width=1000, seeds={"B": 322611272, "C": 322611273, "D": 322611274, "E": 322611275}),
 }
 NO_SHUFFLE_SEEDS = {4: {"A": 402611271, "B": 402611272, "C": 402611273}}
-FRAMES, FPS = 18000, 15
+SEEDS_BY_MINS = {(32, 40): {"A": 324012151, "B": 324012152, "C": 324012153, "D": 324012154, "E": 324012155},
+                 (32, 200): {"A": 322001215}}
+FPS = 15
+FRAMES = 18000                       # 20 min; other durations via --mins
 CHUNKS = (282, 25, 32)               # chunk shape of both A files
 
 
-def make_set(checker, letter, shuffle=True):
+def make_set(checker, letter, shuffle=True, mins=20, out_dir=OUT_DIR):
     cfg = SIZES[checker]
     HEIGHT, WIDTH, CHECKER = cfg["height"], cfg["width"], checker
-    name = f"{letter}_{checker}px_15Hz_20mins_shuffle_x4.h5" if shuffle else f"{letter}_{checker}px_15Hz_20mins_no_shuffle.h5"
-    out = OUT_DIR / name
+    FRAMES = mins * 60 * FPS
+    name = (f"{letter}_{checker}px_15Hz_{mins}mins_shuffle_x4.h5" if shuffle
+            else f"{letter}_{checker}px_15Hz_{mins}mins_no_shuffle.h5")
+    out = Path(out_dir) / name
     if out.exists():
         raise SystemExit(f"{out} already exists - not overwriting")
-    np.random.seed(cfg["seeds"][letter] if shuffle else NO_SHUFFLE_SEEDS[checker][letter])
+    if mins == 20:
+        seed = cfg["seeds"][letter] if shuffle else NO_SHUFFLE_SEEDS[checker][letter]
+    else:
+        if not shuffle:
+            raise SystemExit("no seeds defined for no-shuffle sets of this duration")
+        seed = SEEDS_BY_MINS[(checker, mins)][letter]
+    np.random.seed(seed)
     with h5py.File(out, "w") as f:
         out_w = cfg.get("crop_width", WIDTH)          # 32px: generate 1024 wide, keep the left 1000 columns
         d = f.create_dataset("Noise", shape=(FRAMES, HEIGHT, out_w), dtype="uint8", chunks=CHUNKS,
@@ -77,7 +95,16 @@ def make_set(checker, letter, shuffle=True):
 if __name__ == "__main__":
     checker = int(sys.argv[1])
     args = sys.argv[2:]
+    mins, out_dir = 20, OUT_DIR
+    if "--mins" in args:
+        i = args.index("--mins")
+        mins = int(args[i + 1])
+        del args[i:i + 2]
+    if "--out" in args:
+        i = args.index("--out")
+        out_dir = Path(args[i + 1])
+        del args[i:i + 2]
     shuffle = "--no-shuffle" not in args
     letters = [a for a in args if a != "--no-shuffle"] or (["B", "C", "D", "E"] if shuffle else ["A", "B", "C"])
     for letter in letters:
-        make_set(checker, letter, shuffle)
+        make_set(checker, letter, shuffle, mins, out_dir)
