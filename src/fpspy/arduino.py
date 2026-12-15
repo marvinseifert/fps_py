@@ -15,6 +15,8 @@ _logger = logging.getLogger(__name__)
 # "Changing LED: <idx>" then "Setting power to: <fraction>".
 _ECHO_LED = re.compile(r"^Changing LED:\s*(-?\d+)$")
 _ECHO_POWER = re.compile(r"^Setting power to:\s*([-+]?\d*\.?\d+)$")
+# The firmware's answer to "getpower": every LED's stored power in %.
+_POWER_REPORT = re.compile(r"^Powers:\s*(.+)$")
 
 
 def connect_to_arduino(port="COM3", baud_rate=9600):
@@ -266,6 +268,10 @@ class ArduinoController:
         self._reader_stop = threading.Event()
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
         self._reader_thread.start()
+        # The powers persist on the device between sessions, and opening the
+        # port does not reset the board, so ask rather than assume.
+        if self.arduino.connected and not isinstance(self.arduino, DummyArduino):
+            self._send(arduino_commands.QUERY_POWER)
 
     def _report_connection(self, port):
         """Announce whether there is a real device on the other end.
@@ -355,6 +361,28 @@ class ArduinoController:
         """
         self._send(command)
 
+    def _apply_power_report(self, values_text: str, line: str):
+        """Take the device's "Powers: ..." answer as the current powers."""
+        n = len(arduino_commands.LED_LABELS)
+        try:
+            values = [int(v) for v in values_text.split(",")]
+        except ValueError:
+            values = []
+        if len(values) != n:
+            _logger.warning(f"Unreadable power report from device: {line!r}")
+            return
+        self.led_power = values
+        self.led_power_confirmed = [True] * n
+        self._echo_led = None
+        text = "Device reports LED power: " + ", ".join(
+            f"{name} {pct}%" for name, pct in zip(arduino_commands.LED_LABELS, values)
+        )
+        _logger.info(text)
+        fpspy.fps_queue.put_reply(
+            self.status_queue, "led_power_report", self.sender_idx,
+            values=values, text=text,
+        )
+
     def _check_power_echo(self, line: str):
         """Match the firmware's ledpower echo against what was sent.
 
@@ -363,6 +391,29 @@ class ArduinoController:
         Reports "led_power_confirmed", or "led_power_mismatch" when the
         device stored something other than what fpspy last sent.
         """
+        m = _POWER_REPORT.match(line)
+        if m:
+            self._apply_power_report(m.group(1), line)
+            return
+        if line == "Stimulator ready":
+            # Printed once at boot, when every LED is at the firmware's
+            # default power (4095 = 100 %, src/led_powers.cpp). The only
+            # moment the device's powers are known without being sent.
+            n = len(arduino_commands.LED_LABELS)
+            self.led_power = [arduino_commands.DEFAULT_POWER] * n
+            self.led_power_confirmed = [True] * n
+            self._echo_led = None
+            text = (
+                f"Device started: all LEDs at the firmware default "
+                f"{arduino_commands.DEFAULT_POWER} %"
+            )
+            _logger.info(text)
+            fpspy.fps_queue.put_reply(
+                self.status_queue, "led_power_reset", self.sender_idx,
+                indices=list(range(n)), pct=arduino_commands.DEFAULT_POWER,
+                text=text,
+            )
+            return
         m = _ECHO_LED.match(line)
         if m:
             self._echo_led = int(m.group(1))

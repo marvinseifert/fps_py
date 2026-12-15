@@ -28,6 +28,7 @@ INTERRUPT = "b"
 # (command, what the firmware does with it)
 COMMANDS: list[tuple[str, str]] = [
     ("f", "Play a white full field flash for a configured number of cycles."),
+    ("getpower", "Report the stored power of every LED, as 'Powers: p0,...,p7' in %."),
     ("ledpower", "ledpower <idx> <pct>: store LED power, idx 0=660 1=610 2=560 3=535 4=500 5=460 6=413 7=365, 8=all; pct 0-100. Applies from the next LED command."),
     ("chirp_660", "Play a frequency chirp on LED 660 (Red)."),
     ("chirp_610", "Play a frequency chirp on LED 610 (Orange)."),
@@ -133,6 +134,8 @@ LED_LABELS: list[str] = ["660", "610", "560", "535", "500", "460", "413", "365"]
 # Any index outside 0..7 sets every LED; this is the one fpspy sends.
 ALL_LEDS_INDEX = 8
 POWER_COMMAND = "ledpower"
+# Asks the firmware for the stored powers; it answers "Powers: p0,...,p7".
+QUERY_POWER = "getpower"
 
 # Which all_leds indices each colour command lights. Used to send the power
 # for exactly the LEDs a colour command switches on.

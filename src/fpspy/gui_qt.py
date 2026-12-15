@@ -508,25 +508,74 @@ class InstrumentPanel(QMainWindow):
 
         # LED power, per LED. Shown because a power change persists on the
         # device until the next one, and every later LED command uses it: a
-        # forgotten 12 % would silently dim everything after it.
-        power_row = QHBoxLayout()
-        power_title = QLabel("LED power:")
-        power_title.setToolTip(
-            "Power last set with ledpower, per LED (nm).\n"
-            "Bold: the firmware echoed the value back. Blue: sent, echo not "
+        # forgotten 12 % would silently dim everything after it. The boxes
+        # follow the device, and can be edited and sent with "Set".
+        power_tip = (
+            "LED power per LED (nm), as last set with ledpower.\n"
+            "Green: the firmware echoed the value back. Blue: sent, echo not "
             "seen yet. Orange: the firmware reports a value fpspy did not "
-            "send.\n— : not set since the panel started; the firmware "
-            "cannot be asked."
+            "send. Grey —: not set since the panel started; the firmware "
+            "cannot be asked.\n"
+            "Edit a box (it turns italic) and press Set power values to send "
+            "it. A new power takes effect at the next LED command (e.g. white)."
         )
+        power_row = QHBoxLayout()
+        power_title = QLabel("LED power %:")
+        power_title.setToolTip(power_tip)
         power_row.addWidget(power_title)
-        self.led_power_labels = []
-        for label_text in arduino_commands.LED_LABELS:
-            label = QLabel()
-            label.setToolTip(power_title.toolTip())
-            self.led_power_labels.append(label)
-            power_row.addWidget(label)
+        self.led_power_boxes = []
+        # Boxes edited by the user and not yet sent; the device's reports
+        # don't overwrite them.
+        self._power_edited: set[int] = set()
+        self._setting_power_boxes = False
+        for i, name in enumerate(arduino_commands.LED_LABELS):
+            power_row.addWidget(QLabel(name))
+            box = QSpinBox()
+            # The minimum doubles as "unknown": shown as — until a value is known.
+            box.setSpecialValueText("—")
+            box.setRange(-1, 100)
+            box.setValue(-1)
+            box.setToolTip(power_tip)
+            box.valueChanged.connect(lambda _v, i=i: self._on_power_edited(i))
+            self.led_power_boxes.append(box)
+            power_row.addWidget(box)
         power_row.addStretch()
         layout.addLayout(power_row)
+
+        set_row = QHBoxLayout()
+        set_row.addWidget(QLabel("All:"))
+        self.led_power_all_box = QSpinBox()
+        self.led_power_all_box.setRange(0, 100)
+        self.led_power_all_box.setValue(100)
+        self.led_power_all_box.setToolTip("Copy this value into every LED box.")
+        set_row.addWidget(self.led_power_all_box)
+        fill_btn = QPushButton("Fill")
+        fill_btn.setToolTip("Copy the All value into every LED box (not sent yet).")
+        fill_btn.clicked.connect(self._on_power_fill)
+        set_row.addWidget(fill_btn)
+        self.set_power_btn = QPushButton("Set power values")
+        self.set_power_btn.setToolTip(
+            "Send the edited boxes to the device with ledpower. The light "
+            "changes at the next LED command (e.g. white)."
+        )
+        self.set_power_btn.clicked.connect(self._on_set_power)
+        set_row.addWidget(self.set_power_btn)
+        self.read_power_btn = QPushButton("Read from device")
+        self.read_power_btn.setToolTip(
+            "Ask the device for its stored powers (getpower). Edited boxes "
+            "keep your values. Sent automatically when the panel starts."
+        )
+        self.read_power_btn.clicked.connect(self._on_read_power)
+        set_row.addWidget(self.read_power_btn)
+        self.power_white_check = QCheckBox("then switch on white")
+        self.power_white_check.setToolTip(
+            "After sending the powers, send white so the new powers show at "
+            "once. Off: the LEDs keep their current light until the next LED "
+            "command."
+        )
+        set_row.addWidget(self.power_white_check)
+        set_row.addStretch()
+        layout.addLayout(set_row)
         self._update_led_power_labels()
 
         caption = QLabel(
@@ -820,11 +869,22 @@ class InstrumentPanel(QMainWindow):
         self.device_last_line = text
         self.device_last_time = time.monotonic()
 
+        if reply.kind == "led_power_report":
+            # Every LED at once, straight from the device: the one fully
+            # trustworthy reading.
+            for i, pct in enumerate(reply.payload.get("values", [])):
+                self.led_power[i] = pct
+                self.led_power_state[i] = "confirmed"
+            self._update_led_power_labels()
+            self._append_event(text)
+            return
+
         if reply.kind.startswith("led_power_"):
             state = {
                 "led_power_sent": "sent",
                 "led_power_confirmed": "confirmed",
                 "led_power_mismatch": "mismatch",
+                "led_power_reset": "confirmed",
             }.get(reply.kind)
             if state is not None:
                 for i in reply.payload.get("indices", []):
@@ -1215,12 +1275,68 @@ class InstrumentPanel(QMainWindow):
                 self._update_controls()
 
     def _update_led_power_labels(self):
+        """Show the device's power in every box the user is not editing."""
         styles = {"sent": _PENDING, "confirmed": _OK, "mismatch": _WARN}
-        for i, label in enumerate(self.led_power_labels):
-            name = arduino_commands.LED_LABELS[i]
-            pct = self.led_power[i]
-            label.setText(f"{name}: {'—' if pct is None else f'{pct}%'}")
-            label.setStyleSheet(styles.get(self.led_power_state[i], _MUTED))
+        self._setting_power_boxes = True
+        try:
+            for i, box in enumerate(self.led_power_boxes):
+                if i in self._power_edited:
+                    box.setStyleSheet("font-style: italic;")
+                    continue
+                pct = self.led_power[i]
+                box.setValue(-1 if pct is None else pct)
+                box.setStyleSheet(styles.get(self.led_power_state[i], _MUTED))
+        finally:
+            self._setting_power_boxes = False
+
+    def _on_power_edited(self, idx: int):
+        if self._setting_power_boxes:
+            return  # The device's value being shown, not an edit.
+        if self.led_power_boxes[idx].value() < 0:
+            self._power_edited.discard(idx)
+        else:
+            self._power_edited.add(idx)
+        self._update_led_power_labels()
+
+    def _on_read_power(self):
+        self.client.send_device_command(arduino_commands.QUERY_POWER)
+        self._append_event(f"→ {arduino_commands.QUERY_POWER}")
+        self._set_status("Asked the device for its LED powers…", _PENDING)
+
+    def _on_power_fill(self):
+        value = self.led_power_all_box.value()
+        for box in self.led_power_boxes:
+            box.setValue(value)
+
+    def _on_set_power(self):
+        """Send every edited box with ledpower; one command if all are equal."""
+        if not self._power_edited:
+            self._set_status("No LED power edited; nothing sent.")
+            return
+        values = {i: self.led_power_boxes[i].value() for i in self._power_edited}
+        n_leds = len(arduino_commands.LED_LABELS)
+        if len(values) == n_leds and len(set(values.values())) == 1:
+            commands = [arduino_commands.power_command(
+                arduino_commands.ALL_LEDS_INDEX, next(iter(values.values())))]
+        else:
+            commands = [
+                arduino_commands.power_command(i, pct)
+                for i, pct in sorted(values.items())
+            ]
+        if self.power_white_check.isChecked():
+            commands.append("white")
+        for command in commands:
+            self.client.send_device_command(command)
+            self._append_event(f"→ {command}")
+        # The controller reports each one back as led_power_sent, which
+        # refills the boxes; until then they keep the edited values.
+        self._power_edited.clear()
+        self._set_status(
+            f"Sent {', '.join(commands)}. "
+            + ("" if self.power_white_check.isChecked()
+               else "The light changes at the next LED command."),
+            _PENDING,
+        )
 
     def selected_path(self) -> Optional[Path]:
         item = self.file_list.currentItem()
@@ -1280,6 +1396,9 @@ class InstrumentPanel(QMainWindow):
         # Device commands typed during a loop would land mid-protocol, where
         # the firmware drops them, or change the LEDs under the loop's feet.
         self.send_cmd_btn.setEnabled(not looping)
+        self.set_power_btn.setEnabled(not looping)
+        # Bytes sent while a protocol runs are dropped; the loop owns the device.
+        self.read_power_btn.setEnabled(not looping)
         self.prev_btn.setEnabled(stepping and self.current_frame >= 0)
         self.next_btn.setEnabled(stepping and self.current_frame < self.total_frames - 1)
 
